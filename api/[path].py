@@ -1,4 +1,5 @@
 """Route ShopSense API requests through the shared HTTP handler on Vercel."""
+
 from pathlib import Path
 import sys
 
