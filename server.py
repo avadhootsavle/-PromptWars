@@ -108,7 +108,7 @@ class Handler(SimpleHTTPRequestHandler):
   return c.execute('SELECT users.* FROM sessions JOIN users ON users.id=sessions.user_id WHERE token=? AND expires>?',(cookies.get('session',''),time.time())).fetchone()
  def do_GET(self):
   path=self.path.split('?',1)[0]
-  if path=='/healthz':
+  if path in ('/healthz','/api/healthz'):
    try:
     with db() as c:c.execute('SELECT 1').fetchone()
     self.send_response(200);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'ok\n')

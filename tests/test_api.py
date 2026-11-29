@@ -19,7 +19,8 @@ class API(unittest.TestCase):
   self.assertEqual(r.status,expected);return json.load(r)
  def signup(self,suffix):self.call('signup',{'email':suffix+'@example.test','password':'Testing-pass-123','shop':'Test shop','area':'Test area'})
  def test_health_endpoint(self):
-  with urllib.request.urlopen(f'http://localhost:{self.port}/healthz') as response:self.assertEqual(response.status,200);self.assertEqual(response.read().strip(),b'ok')
+  for path in ('/healthz','/api/healthz'):
+   with urllib.request.urlopen(f'http://localhost:{self.port}{path}') as response:self.assertEqual(response.status,200);self.assertEqual(response.read().strip(),b'ok')
  def test_auth_onboarding_persistence(self):
   self.call('workspace',expected=401);self.signup('auth');self.assertFalse(self.call('workspace')['onboarded']);self.call('onboarding',{});self.call('logout',{});self.call('workspace',expected=401)
   self.call('login',{'email':'auth@example.test','password':'Wrong-password-123'},401)
