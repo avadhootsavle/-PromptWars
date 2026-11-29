@@ -25,4 +25,4 @@ Supplier directory, coverage-based restock estimates, copyable order drafts, and
 
 
 ## Gmail campaign setup
-The server reads `shopsense/.env` on startup. The file is ignored by Git and restricted to the current user. Replace the empty `SHOPSENSE_GMAIL_APP_PASSWORD` with a newly generated app password after revoking the one exposed in chat, then restart `python3 server.py`. Existing environment variables take precedence. Email is sent by SMTP over SSL; use the app's final confirmation to send. Never add credentials to source files or commit `.env`.
+The server reads `shopsense/.env` on startup. Run `python3 configure_email.py` to enter a newly generated Gmail app password through a hidden prompt. The setup command writes the value to the Git-ignored `.env` file with owner-only permissions. Revoke the app password exposed in chat first. Restart `python3 server.py` after setup. Existing environment variables take precedence. Email is sent by SMTP over SSL; use the app's final confirmation to send. Never add credentials to source files or commit `.env`.
