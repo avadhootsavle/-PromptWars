@@ -1,10 +1,12 @@
-import os, json, sqlite3, secrets, hashlib, hmac, time, math, re, smtplib, ssl
+import os, json, sqlite3, secrets, hashlib, hmac, time, math, re, smtplib, ssl, base64, binascii
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 from email.message import EmailMessage
+from html import escape
 ROOT=Path(__file__).parent
+COOKIE_SECURE=os.environ.get('SHOPSENSE_COOKIE_SECURE','').strip().lower() in ('1','true','yes')
 # Optional private local configuration. Existing process environment takes precedence.
 def load_local_env():
  path=ROOT/'.env'
@@ -17,17 +19,79 @@ def load_local_env():
   key,value=line.split('=',1);key=key.strip();value=value.strip().strip('\"').strip("'")
   if key in ('SHOPSENSE_GMAIL_USER','SHOPSENSE_GMAIL_APP_PASSWORD') and value and key not in os.environ:os.environ[key]=value
 load_local_env()
-DB=Path(os.environ.get('SHOPSENSE_DB',str(ROOT/'data'/'shopsense.db')))
-DB.parent.mkdir(parents=True,exist_ok=True)
-def db():
- c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
-with db() as c:
- c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,password TEXT,salt TEXT,shop TEXT,area TEXT); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER,expires REAL); CREATE TABLE IF NOT EXISTS records(user_id INTEGER PRIMARY KEY,items TEXT DEFAULT '[]',ledger TEXT DEFAULT '[]');''')
-with db() as c:
- if 'onboarded' not in [r[1] for r in c.execute('PRAGMA table_info(users)')]: c.execute('ALTER TABLE users ADD COLUMN onboarded INTEGER DEFAULT 0')
-with db() as c:
- for column in ('khata','suppliers','contacts','campaigns','sales'):
-  if column not in [r[1] for r in c.execute('PRAGMA table_info(records)')]:c.execute(f"ALTER TABLE records ADD COLUMN {column} TEXT DEFAULT '[]'")
+
+def campaign_email_html(shop, area, body, product, old_price, new_price, logo_data=""):
+ shop_name=escape(shop)
+ location=escape(area) if area else 'Your neighbourhood'
+ product_name=escape(product)
+ logo_markup='<img src="cid:shopsense-logo" alt="'+shop_name+' logo" width="64" height="64" style="display:block;object-fit:contain;margin:0 0 14px;background:#f2efe8;padding:5px">' if logo_data else ''
+ paragraphs=''.join('<p style="margin:0 0 16px;line-height:1.75;color:#263c46;font-size:16px">'+escape(line)+'</p>' for line in body.splitlines() if line.strip())
+ def rupees(value):return '₹'+format(value,',.2f').rstrip('0').rstrip('.')
+ old_text=rupees(old_price);new_text=rupees(new_price);saving=max(0,round((old_price-new_price)/old_price*100))
+ return ('<!doctype html><html><body style="margin:0;padding:0;background:#e9e5dc;color:#182c42;font-family:Arial,Helvetica,sans-serif">'
+  '<div style="display:none;max-height:0;overflow:hidden;opacity:0">'+product_name+' now '+new_text+' at '+shop_name+'. A good local find, close to home.</div>'
+  '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#e9e5dc;padding:30px 12px"><tr><td align="center">'
+  '<table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;width:100%;background:#f6f3ec;border-collapse:collapse">'
+  '<tr><td style="background:#182c42;padding:27px 34px;border-left:6px solid #1ba995;color:#f6f3ec">'+logo_markup+
+  '<div style="font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#72d2c1">A GOOD FIND, CLOSE TO HOME</div>'
+  '<div style="font-size:24px;font-weight:bold;margin-top:8px">'+shop_name+'</div>'
+  '<div style="font-size:13px;color:#c5d3d4;margin-top:5px">'+location+'</div></td></tr>'
+  '<tr><td style="padding:30px 34px 16px"><div style="font-size:11px;font-weight:bold;letter-spacing:1.6px;color:#ad401e;text-transform:uppercase;margin-bottom:12px">A LOCAL PRICE DROP</div>'
+  '<div style="font-family:Georgia,serif;font-size:28px;line-height:1.2;color:#182c42">'+product_name+'</div>'
+  '<table role="presentation" cellspacing="0" cellpadding="0" style="margin-top:20px;background:#e7e5dc;border-left:4px solid #1ba995;width:100%"><tr><td style="padding:20px 22px">'
+  '<span style="font-size:14px;color:#52606b;text-decoration:line-through;margin-right:12px">'+old_text+'</span>'
+  '<strong style="font-size:34px;letter-spacing:-1px;color:#182c42">'+new_text+'</strong>'
+  '<span style="display:inline-block;background:#ad401e;color:#fff7ef;font-size:12px;font-weight:bold;padding:7px 10px;margin-left:12px;vertical-align:5px">SAVE '+str(saving)+'%</span>'
+  '</td></tr></table>'
+  '<div style="font-size:13px;line-height:1.6;color:#52606b;margin-top:14px">Ask for this offer at '+location+'. Available while current stock lasts.</div>'
+  '<div style="margin:23px 0 26px;background:#182c42;color:#f6f3ec;padding:15px 18px;font-size:12px;letter-spacing:.7px;text-align:center">GOOD LOCAL FINDS, STRAIGHT FROM THE SHOP AROUND YOUR CORNER</div>'
+  +paragraphs+
+  '<div style="border-top:1px solid #c9c8c0;margin-top:24px;padding-top:16px;font-size:12px;line-height:1.65;color:#52606b">You received this offer because you opted in to updates from '+shop_name+'. To stop future offers, reply and ask the shop to remove you.</div>'
+  '</td></tr><tr><td style="background:#e2ded5;padding:17px 34px;font-size:11px;letter-spacing:.5px;color:#52606b">SHOP LOCAL · '+shop_name.upper()+'</td></tr>'
+  '</table></td></tr></table></body></html>')
+
+DATABASE_URL=os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL')
+if DATABASE_URL:
+ import psycopg
+ from psycopg import IntegrityError as PGIntegrityError
+ class HybridRow(dict):
+  def __getitem__(self,key):return tuple(self.values())[key] if isinstance(key,int) else super().__getitem__(key)
+ def hybrid_row(cursor):
+  names=[column.name for column in cursor.description] if cursor.description else []
+  return lambda values:HybridRow(zip(names,values))
+ class PGConnection:
+  def __init__(self):self.connection=psycopg.connect(DATABASE_URL,row_factory=hybrid_row)
+  def __enter__(self):return self
+  def __exit__(self,kind,value,traceback):
+   try:self.connection.rollback() if kind else self.connection.commit()
+   finally:self.connection.close()
+   return False
+  def execute(self,query,params=()):
+   if query.strip().upper()=='BEGIN IMMEDIATE':query='BEGIN'
+   return self.connection.execute(query.replace('?','%s'),params)
+ def db():return PGConnection()
+ DB_ERRORS=(sqlite3.Error,psycopg.Error)
+ DB_INTEGRITY_ERRORS=(sqlite3.IntegrityError,PGIntegrityError)
+ with db() as c:
+  c.execute('''CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,email TEXT NOT NULL UNIQUE,password TEXT NOT NULL,salt TEXT NOT NULL,shop TEXT NOT NULL,area TEXT NOT NULL,onboarded BOOLEAN NOT NULL DEFAULT FALSE,owner_name TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',logo_data TEXT)''')
+  c.execute('''CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires DOUBLE PRECISION NOT NULL)''')
+  c.execute('''CREATE TABLE IF NOT EXISTS records(user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,items TEXT NOT NULL DEFAULT '[]',ledger TEXT NOT NULL DEFAULT '[]',khata TEXT NOT NULL DEFAULT '[]',suppliers TEXT NOT NULL DEFAULT '[]',contacts TEXT NOT NULL DEFAULT '[]',campaigns TEXT NOT NULL DEFAULT '[]',sales TEXT NOT NULL DEFAULT '[]')''')
+else:
+ DB=Path(os.environ.get('SHOPSENSE_DB',str(ROOT/'data'/'shopsense.db')))
+ DB.parent.mkdir(parents=True,exist_ok=True)
+ def db():
+  c=sqlite3.connect(DB);c.row_factory=sqlite3.Row;return c
+ DB_ERRORS=(sqlite3.Error,)
+ DB_INTEGRITY_ERRORS=(sqlite3.IntegrityError,)
+ with db() as c:
+  c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT UNIQUE,password TEXT,salt TEXT,shop TEXT,area TEXT); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER,expires REAL); CREATE TABLE IF NOT EXISTS records(user_id INTEGER PRIMARY KEY,items TEXT DEFAULT '[]',ledger TEXT DEFAULT '[]');''')
+ with db() as c:
+  if 'onboarded' not in [r[1] for r in c.execute('PRAGMA table_info(users)')]:c.execute('ALTER TABLE users ADD COLUMN onboarded INTEGER DEFAULT 0')
+  for column,definition in (('owner_name',"TEXT NOT NULL DEFAULT ''"),('phone',"TEXT NOT NULL DEFAULT ''"),('logo_data','TEXT')):
+   if column not in [r[1] for r in c.execute('PRAGMA table_info(users)')]:c.execute(f'ALTER TABLE users ADD COLUMN {column} {definition}')
+ with db() as c:
+  for column in ('khata','suppliers','contacts','campaigns','sales'):
+   if column not in [r[1] for r in c.execute('PRAGMA table_info(records)')]:c.execute(f"ALTER TABLE records ADD COLUMN {column} TEXT DEFAULT '[]'")
 def status_date_expired(expiry):
  try:return date.fromisoformat(expiry)<datetime.now(ZoneInfo('Asia/Kolkata')).date()
  except (ValueError,TypeError):return True
@@ -41,13 +105,20 @@ class Handler(SimpleHTTPRequestHandler):
   cookies=dict(p.strip().split('=',1) for p in self.headers.get('Cookie','').split(';') if '=' in p)
   return c.execute('SELECT users.* FROM sessions JOIN users ON users.id=sessions.user_id WHERE token=? AND expires>?',(cookies.get('session',''),time.time())).fetchone()
  def do_GET(self):
+  if self.path=='/healthz':
+   try:
+    with db() as c:c.execute('SELECT 1').fetchone()
+    self.send_response(200);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'ok\n')
+   except DB_ERRORS:
+    self.send_response(503);self.send_header('Content-Type','text/plain; charset=utf-8');self.end_headers();self.wfile.write(b'database unavailable\n')
+   return
   if not self.path.startswith('/api/'): return super().do_GET()
   if self.path!='/api/workspace':return self.reply(404,{'error':'Not found'})
   with db() as c:
    u=self.user(c)
    if not u:return self.reply(401,{'error':'Please sign in.'})
    r=c.execute('SELECT * FROM records WHERE user_id=?',(u['id'],)).fetchone()
-   return self.reply(200,{'shop':u['shop'],'area':u['area'],'onboarded':bool(u['onboarded']),'items':json.loads(r['items']),'ledger':json.loads(r['ledger']),'khata':json.loads(r['khata']),'suppliers':json.loads(r['suppliers']),'contacts':json.loads(r['contacts']),'campaigns':json.loads(r['campaigns']),'sales':json.loads(r['sales']),'email_configured':bool(os.environ.get('SHOPSENSE_GMAIL_USER','').strip() and os.environ.get('SHOPSENSE_GMAIL_APP_PASSWORD','').strip())})
+   return self.reply(200,{'email':u['email'],'owner_name':u['owner_name'],'phone':u['phone'],'logo_data':u['logo_data'] or '', 'shop':u['shop'],'area':u['area'],'onboarded':bool(u['onboarded']),'items':json.loads(r['items']),'ledger':json.loads(r['ledger']),'khata':json.loads(r['khata']),'suppliers':json.loads(r['suppliers']),'contacts':json.loads(r['contacts']),'campaigns':json.loads(r['campaigns']),'sales':json.loads(r['sales']),'email_configured':bool(os.environ.get('SHOPSENSE_GMAIL_USER','').strip() and os.environ.get('SHOPSENSE_GMAIL_APP_PASSWORD','').strip())})
  def do_POST(self):
   if self.headers.get('Origin') and self.headers['Origin'] not in ('http://'+self.headers.get('Host',''),'https://'+self.headers.get('Host','')):return self.reply(403,{'error':'Invalid origin'})
   try:
@@ -65,21 +136,41 @@ class Handler(SimpleHTTPRequestHandler):
       if not shop or len(shop)>80 or len(area)>80:raise ValueError('Enter your shop name and neighborhood (up to 80 characters).')
       salt=secrets.token_hex(16); hashed=hashlib.scrypt(pw.encode(),salt=salt.encode(),n=16384,r=8,p=1).hex()
       try:
-       uid=c.execute('INSERT INTO users(email,password,salt,shop,area) VALUES(?,?,?,?,?)',(email,hashed,salt,shop,area)).lastrowid
-      except sqlite3.IntegrityError:raise ValueError('An account already exists for this email. Please sign in.')
+       uid=c.execute('INSERT INTO users(email,password,salt,shop,area) VALUES(?,?,?,?,?) RETURNING id',(email,hashed,salt,shop,area)).fetchone()['id']
+      except DB_INTEGRITY_ERRORS:raise ValueError('An account already exists for this email. Please sign in.')
       c.execute('INSERT INTO records(user_id) VALUES(?)',(uid,))
      else:
       u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
       if not u or not hmac.compare_digest(u['password'],hashlib.scrypt(pw.encode(),salt=u['salt'].encode(),n=16384,r=8,p=1).hex()):return self.reply(401,{'error':'Email or password is incorrect.'})
       uid=u['id']
      token=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,uid,time.time()+86400))
-     return self.reply(200,{'ok':True},f'session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400')
+     secure='; Secure' if COOKIE_SECURE else ''
+     return self.reply(200,{'ok':True},f'session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400{secure}')
     u=self.user(c)
     if not u:return self.reply(401,{'error':'Please sign in.'})
     if self.path=='/api/logout':
-     c.execute('DELETE FROM sessions WHERE user_id=?',(u['id'],));return self.reply(200,{'ok':True},'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
+     c.execute('DELETE FROM sessions WHERE user_id=?',(u['id'],));secure='; Secure' if COOKIE_SECURE else '';return self.reply(200,{'ok':True},'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+secure)
     if self.path=='/api/onboarding':
      c.execute('UPDATE users SET onboarded=1 WHERE id=?',(u['id'],))
+    elif self.path=='/api/profile':
+     owner_name=str(d.get('owner_name','')).strip();shop=str(d.get('shop','')).strip();area=str(d.get('area','')).strip();phone=re.sub(r'[\s()-]','',str(d.get('phone','')).strip());email=str(d.get('email','')).strip().lower()
+     if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254:raise ValueError('Enter a valid sign-in email address.')
+     if not shop or len(shop)>80 or len(area)>80 or len(owner_name)>80:raise ValueError('Shop name is required. Names and neighborhood must be 80 characters or fewer.')
+     if phone and not re.fullmatch(r'(?:\+91)?[6-9][0-9]{9}',phone):raise ValueError('Enter a valid 10-digit Indian mobile number, or leave it blank.')
+     if phone.startswith('+91'):phone=phone[3:]
+     logo=d.get('logo_data','')
+     if logo is not None and logo!='':
+      match=re.fullmatch(r'data:(image/png|image/jpeg|image/webp);base64,([A-Za-z0-9+/]+={0,2})',str(logo))
+      if not match:raise ValueError('Use a PNG, JPEG, or WebP logo image.')
+      try:raw=base64.b64decode(match.group(2),validate=True)
+      except (ValueError,binascii.Error):raise ValueError('The logo image could not be read.')
+      if not raw or len(raw)>400000:raise ValueError('Logo images must be 400 KB or smaller.')
+      mime=match.group(1);valid=(mime=='image/png' and raw.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and raw.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and len(raw)>=12 and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP')
+      if not valid:raise ValueError('The file contents do not match its image type.')
+      logo='data:'+mime+';base64,'+match.group(2)
+     else:logo=''
+     try:c.execute('UPDATE users SET email=?,owner_name=?,shop=?,area=?,phone=?,logo_data=? WHERE id=?',(email,owner_name,shop,area,phone,logo or None,u['id']))
+     except DB_INTEGRITY_ERRORS:raise ValueError('That sign-in email is already used by another account.')
     elif self.path=='/api/items':
      items=d.get('items')
      if not isinstance(items,list) or len(items)>5000:raise ValueError('Invalid inventory')
@@ -123,23 +214,32 @@ class Handler(SimpleHTTPRequestHandler):
      rows.append({'id':secrets.token_hex(8),'name':contact,'email':email,'opted_in':True,'added':datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()})
      c.execute('UPDATE records SET contacts=? WHERE user_id=?',(json.dumps(rows),u['id']))
     elif self.path=='/api/campaign':
-     item_id=d.get('item_id'); subject=str(d.get('subject','')).strip(); body=str(d.get('body','')).strip(); ids=d.get('contact_ids')
+     item_id=d.get('item_id'); subject=str(d.get('subject','')).strip(); body=str(d.get('body','')).strip(); ids=d.get('contact_ids');old_price=d.get('old_price');new_price=d.get('new_price')
      if type(item_id) is not int or not subject or len(subject)>180 or not body or len(body)>5000 or not isinstance(ids,list) or not 1<=len(ids)<=50:raise ValueError('Choose a product, add a subject and message, and select 1 to 50 opted-in customers.')
+     if isinstance(old_price,bool) or not isinstance(old_price,(int,float)) or isinstance(new_price,bool) or not isinstance(new_price,(int,float)) or not math.isfinite(old_price) or not math.isfinite(new_price) or not 0.01<=new_price<old_price<=1e9:raise ValueError('Enter valid prices. The offer price must be lower than the previous price.')
      rows=json.loads(c.execute('SELECT contacts FROM records WHERE user_id=?',(u['id'],)).fetchone()[0]); chosen=[x for x in rows if x['id'] in ids and x['opted_in']]
      if len(chosen)!=len(set(ids)):raise ValueError('Recipients must be opted-in customers in your list.')
      item=next((x for x in json.loads(c.execute('SELECT items FROM records WHERE user_id=?',(u['id'],)).fetchone()[0]) if x['id']==item_id),None)
      if not item:raise ValueError('Product not found in your inventory.')
+     if item['qty']<1 or status_date_expired(item['expiry']):raise ValueError('This product is out of stock or expired and cannot be promoted.')
      sender=os.environ.get('SHOPSENSE_GMAIL_USER','').strip(); password=os.environ.get('SHOPSENSE_GMAIL_APP_PASSWORD','').replace(' ','')
      if not sender or not password:return self.reply(503,{'error':'Email sending is not configured on this server. Campaigns are not sent.'})
-     msg=EmailMessage();msg['Subject']=subject;msg['From']=sender;msg['To']=sender;msg.set_content(body);msg.add_alternative('<div style="font-family:Arial;white-space:pre-wrap">'+__import__('html').escape(body)+'</div><p><small>Shared by '+__import__('html').escape(u['shop'])+'. Reply to opt out of future offers.</small></p>',subtype='html')
      sent=[];failed=[]
-     for recipient in chosen:
-      try:
-       mail=EmailMessage();mail['Subject']=subject;mail['From']=sender;mail['To']=recipient['email'];mail.set_content(body+'\n\nYou received this because you opted in to offers from '+u['shop']+'. Reply to this email to opt out.')
-       mail.add_alternative('<div style="font-family:Arial;white-space:pre-wrap">'+__import__('html').escape(body)+'</div><p><small>You received this because you opted in to offers from '+__import__('html').escape(u['shop'])+'. Reply to this email to opt out.</small></p>',subtype='html')
-       with smtplib.SMTP_SSL('smtp.gmail.com',465,context=ssl.create_default_context(),timeout=15) as server:server.login(sender,password);server.send_message(mail)
-       sent.append(recipient['id'])
-      except Exception:failed.append(recipient['id'])
+     try:
+      with smtplib.SMTP_SSL('smtp.gmail.com',465,context=ssl.create_default_context(),timeout=15) as server:
+       server.login(sender,password)
+       for recipient in chosen:
+        try:
+         mail=EmailMessage();mail['Subject']=subject;mail['From']=sender;mail['To']=recipient['email'];old_text='₹'+format(old_price,',.2f').rstrip('0').rstrip('.');new_text='₹'+format(new_price,',.2f').rstrip('0').rstrip('.');mail.set_content(item['name']+': '+new_text+' (earlier '+old_text+').\n\n'+body+'\n\nYou received this because you opted in to offers from '+u['shop']+'. Reply and ask the shop to remove you from future offers.')
+         mail.add_alternative(campaign_email_html(u['shop'],u['area'],body,item['name'],old_price,new_price,u['logo_data'] or ''),subtype='html')
+         if u['logo_data']:
+          mime,encoded=u['logo_data'].split(',',1);subtype=mime.split('/',1)[1];ext='jpg' if subtype=='jpeg' else subtype;html_part=mail.get_body(preferencelist=('html',))
+          html_part.add_related(base64.b64decode(encoded),maintype='image',subtype=subtype,cid='<shopsense-logo>',filename='shop-logo.'+ext,disposition='inline')
+         server.send_message(mail)
+         sent.append(recipient['id'])
+        except Exception:failed.append(recipient['id'])
+     except Exception:
+      failed.extend(recipient['id'] for recipient in chosen if recipient['id'] not in sent and recipient['id'] not in failed)
      summary={'id':secrets.token_hex(8),'subject':subject,'item':item['name'],'sent':len(sent),'failed':len(failed),'date':datetime.now(ZoneInfo('Asia/Kolkata')).isoformat(),'status':'sent' if not failed else ('partial' if sent else 'failed')}
      campaigns=json.loads(c.execute('SELECT campaigns FROM records WHERE user_id=?',(u['id'],)).fetchone()[0]);campaigns.insert(0,summary);c.execute('UPDATE records SET campaigns=? WHERE user_id=?',(json.dumps(campaigns),u['id']))
      return self.reply(200,{'ok':True,'campaign':summary})
@@ -176,5 +276,6 @@ class Handler(SimpleHTTPRequestHandler):
   except (ValueError,TypeError,KeyError,UnicodeDecodeError) as e:return self.reply(400,{'error':str(e)})
 if __name__=='__main__':
  port=int(os.environ.get('PORT','8081'))
- print(f'ShopSense running at http://localhost:{port}',flush=True)
- ThreadingHTTPServer(('127.0.0.1',port),Handler).serve_forever()
+ host=os.environ.get('HOST','127.0.0.1')
+ print(f'ShopSense running at http://{host}:{port}',flush=True)
+ ThreadingHTTPServer((host,port),Handler).serve_forever()

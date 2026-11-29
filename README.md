@@ -1,11 +1,15 @@
 # ShopSense
-Run `python3 server.py`, then open http://localhost:8081.
+Run `python3 server.py`, then open http://localhost:8081. For a ready-made grocery inventory demo, import `Kirana_Rashan_Demo.csv` from the Inventory page.
 
 Create an account to start an empty workspace. Inventory and bookkeeping entries persist in SQLite (`data/shopsense.db`), scoped to the signed-in user. Passwords are hashed with scrypt; sessions use HttpOnly, SameSite cookies. Data and secrets are excluded from Git.
 
-Features: signup/login/logout, inventory creation and sales, stock alerts, CSV export, marketing templates in English/Hindi, downloadable offer posters, payments received/expenses/withdrawal ledger.
+Features: signup/login/logout, editable business profile, account email and shop details, PNG/JPEG/WebP logo storage and branded offer/email assets, inventory and sales, stock alerts, CSV import/export, English/Hindi/Marathi promotion templates, customer khata, supplier restock drafts, email campaigns, and a manual payments/expenses/withdrawals ledger.
 
 The ledger records entered transactions; it does not connect to banks or transfer money. Promotions use templates, not a language model. This development server binds to localhost. Before public launch, add TLS/secure cookies, login rate limiting, email verification and account recovery, operational backups, and production hosting. No native/mobile download package exists yet.
+
+## Vercel deployment preparation
+
+The repository includes a Python API function and serves the frontend from `dist`. Import this repository into Vercel with the ShopSense directory as the project root. Connect a managed PostgreSQL database and set its connection string as `DATABASE_URL` (or `POSTGRES_URL`); local SQLite is for development only and is not persistent on Vercel. Set `SHOPSENSE_COOKIE_SECURE=true`. To enable campaigns, configure `SHOPSENSE_GMAIL_USER` and `SHOPSENSE_GMAIL_APP_PASSWORD` as encrypted Vercel environment variables. Never import `.env` or the local `data/` directory. Before inviting real merchants, replace the preview Terms and Privacy notice with the service operator, support contact, hosted-data retention and deletion details.
 
 ## Verification
 Run `python3 tests/test_api.py` and `node tests/test_stock.cjs`.
@@ -14,7 +18,7 @@ API regression tests use a temporary database and check signup/login/logout, onb
 
 Browser verification completed for signup, tutorial, inventory creation and decrement, English/Hindi promotions, copying, CSV and SVG downloads, payment records, chart updates and refresh persistence. Export contents were checked. No JavaScript errors appeared during those flows.
 
-Remaining scope limits: no live payment provider, no AI model integration, no CSV import, no password recovery, no public deployment. Inventory writes replace the account inventory list; concurrent editing from multiple devices is not yet supported. Preview terms/privacy need operator details before launch.
+Remaining scope limits: no live payment provider, no AI model integration, no password recovery, no public deployment. Inventory writes replace the account inventory list; concurrent editing from multiple devices is not yet supported. Preview terms/privacy need operator details before launch.
 
 ## Indian retail workflows
 Customer khata records credit and partial repayments. Repayments are capped at the balance and atomically create a ledger payment. Overdue calculations allocate repayments to the oldest credit first. A distinct customer name/reference is required for each person.

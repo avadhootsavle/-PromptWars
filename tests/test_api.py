@@ -18,6 +18,8 @@ class API(unittest.TestCase):
   except urllib.error.HTTPError as e:r=e
   self.assertEqual(r.status,expected);return json.load(r)
  def signup(self,suffix):self.call('signup',{'email':suffix+'@example.test','password':'Testing-pass-123','shop':'Test shop','area':'Test area'})
+ def test_health_endpoint(self):
+  with urllib.request.urlopen(f'http://localhost:{self.port}/healthz') as response:self.assertEqual(response.status,200);self.assertEqual(response.read().strip(),b'ok')
  def test_auth_onboarding_persistence(self):
   self.call('workspace',expected=401);self.signup('auth');self.assertFalse(self.call('workspace')['onboarded']);self.call('onboarding',{});self.call('logout',{});self.call('workspace',expected=401)
   self.call('login',{'email':'auth@example.test','password':'Wrong-password-123'},401)
@@ -61,4 +63,30 @@ class API(unittest.TestCase):
   state=self.call('workspace');self.assertEqual(state['sales'][0]['total'],41);self.assertEqual(state['sales'][0]['customer'],'Asha');self.assertEqual(state['items'][0]['qty'],3);self.assertEqual(state['ledger'][0]['method'],'upi')
   self.call('contact-preference',{'id':cid,'opted_in':False});self.assertFalse(self.call('workspace')['contacts'][0]['opted_in'])
   self.call('sale',{'customer':'Asha','item_id':7,'qty':4,'method':'cash'},400)
+ def test_campaign_rejects_invalid_price_or_unavailable_product(self):
+  self.signup('campaign-validation')
+  product={'id':13,'name':'Fresh Milk','qty':5,'price':50,'cost':40,'daily':2,'expiry':'2030-01-01'}
+  self.call('items',{'items':[product]})
+  self.call('contacts',{'name':'Customer','email':'customer@example.test'})
+  cid=self.call('workspace')['contacts'][0]['id']
+  base={'item_id':13,'subject':'Local offer','body':'Visit the shop','contact_ids':[cid]}
+  self.call('campaign',{**base,'old_price':50,'new_price':50},400)
+  self.call('campaign',{**base,'old_price':50,'new_price':0},400)
+  self.call('items',{'items':[{**product,'qty':0}]})
+  self.call('campaign',{**base,'old_price':50,'new_price':45},400)
+ def test_profile_edit_logo_and_account_isolation(self):
+  self.signup('profile')
+  logo='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOQ9rX6DwACywGin9qhYAAAAABJRU5ErkJggg=='
+  self.call('profile',{'email':'owner-new@example.test','owner_name':'Asha','shop':'Asha General Store','area':'Pune Camp','phone':'9876543210','logo_data':logo})
+  state=self.call('workspace');self.assertEqual((state['email'],state['owner_name'],state['shop'],state['area'],state['phone'],state['logo_data']),('owner-new@example.test','Asha','Asha General Store','Pune Camp','9876543210',logo))
+  for bad in [{'phone':'123'},{'logo_data':'data:image/svg+xml;base64,PHN2Zz4='},{'logo_data':'data:image/png;base64,AAAA'}]:
+   self.call('profile',{'email':'owner-new@example.test','owner_name':'Asha','shop':'Asha General Store','area':'Pune Camp','phone':'9876543210','logo_data':logo,**bad},400)
+  self.assertEqual(self.call('workspace')['logo_data'],logo)
+  self.call('profile',{'email':'owner-new@example.test','owner_name':'','shop':'Asha General Store','area':'Pune Camp','phone':'','logo_data':''})
+  state=self.call('workspace');self.assertEqual(state['logo_data'],'');self.assertEqual(state['phone'],'')
+  other=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+  self.call('signup',{'email':'profile-other@example.test','password':'Testing-pass-123','shop':'Other','area':'Other'},client=other)
+  clean=self.call('workspace',client=other);self.assertEqual(clean['shop'],'Other');self.assertEqual(clean['logo_data'],'')
+  self.call('login',{'email':'owner-new@example.test','password':'Testing-pass-123'})
+  self.assertEqual(self.call('workspace')['shop'],'Asha General Store')
 if __name__=='__main__':unittest.main(verbosity=2)
