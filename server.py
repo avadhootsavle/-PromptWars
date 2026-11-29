@@ -73,9 +73,11 @@ if DATABASE_URL:
  DB_ERRORS=(sqlite3.Error,psycopg.Error)
  DB_INTEGRITY_ERRORS=(sqlite3.IntegrityError,PGIntegrityError)
  with db() as c:
-  c.execute('''CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,email TEXT NOT NULL UNIQUE,password TEXT NOT NULL,salt TEXT NOT NULL,shop TEXT NOT NULL,area TEXT NOT NULL,onboarded BOOLEAN NOT NULL DEFAULT FALSE,owner_name TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',logo_data TEXT)''')
-  c.execute('''CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires DOUBLE PRECISION NOT NULL)''')
-  c.execute('''CREATE TABLE IF NOT EXISTS records(user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,items TEXT NOT NULL DEFAULT '[]',ledger TEXT NOT NULL DEFAULT '[]',khata TEXT NOT NULL DEFAULT '[]',suppliers TEXT NOT NULL DEFAULT '[]',contacts TEXT NOT NULL DEFAULT '[]',campaigns TEXT NOT NULL DEFAULT '[]',sales TEXT NOT NULL DEFAULT '[]')''')
+  if not all(c.execute("SELECT to_regclass('public.users'), to_regclass('public.sessions'), to_regclass('public.records')").fetchone().values()):
+   c.execute("SELECT pg_advisory_xact_lock(hashtext('shopsense_schema'))")
+   c.execute('''CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,email TEXT NOT NULL UNIQUE,password TEXT NOT NULL,salt TEXT NOT NULL,shop TEXT NOT NULL,area TEXT NOT NULL,onboarded BOOLEAN NOT NULL DEFAULT FALSE,owner_name TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',logo_data TEXT)''')
+   c.execute('''CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,expires DOUBLE PRECISION NOT NULL)''')
+   c.execute('''CREATE TABLE IF NOT EXISTS records(user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,items TEXT NOT NULL DEFAULT '[]',ledger TEXT NOT NULL DEFAULT '[]',khata TEXT NOT NULL DEFAULT '[]',suppliers TEXT NOT NULL DEFAULT '[]',contacts TEXT NOT NULL DEFAULT '[]',campaigns TEXT NOT NULL DEFAULT '[]',sales TEXT NOT NULL DEFAULT '[]')''')
 else:
  DB=Path(os.environ.get('SHOPSENSE_DB',str(ROOT/'data'/'shopsense.db')))
  DB.parent.mkdir(parents=True,exist_ok=True)
@@ -105,15 +107,16 @@ class Handler(SimpleHTTPRequestHandler):
   cookies=dict(p.strip().split('=',1) for p in self.headers.get('Cookie','').split(';') if '=' in p)
   return c.execute('SELECT users.* FROM sessions JOIN users ON users.id=sessions.user_id WHERE token=? AND expires>?',(cookies.get('session',''),time.time())).fetchone()
  def do_GET(self):
-  if self.path=='/healthz':
+  path=self.path.split('?',1)[0]
+  if path=='/healthz':
    try:
     with db() as c:c.execute('SELECT 1').fetchone()
     self.send_response(200);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'ok\n')
    except DB_ERRORS:
     self.send_response(503);self.send_header('Content-Type','text/plain; charset=utf-8');self.end_headers();self.wfile.write(b'database unavailable\n')
    return
-  if not self.path.startswith('/api/'): return super().do_GET()
-  if self.path!='/api/workspace':return self.reply(404,{'error':'Not found'})
+  if not path.startswith('/api/'): return super().do_GET()
+  if path!='/api/workspace':return self.reply(404,{'error':'Not found'})
   with db() as c:
    u=self.user(c)
    if not u:return self.reply(401,{'error':'Please sign in.'})
@@ -151,7 +154,7 @@ class Handler(SimpleHTTPRequestHandler):
     if self.path=='/api/logout':
      c.execute('DELETE FROM sessions WHERE user_id=?',(u['id'],));secure='; Secure' if COOKIE_SECURE else '';return self.reply(200,{'ok':True},'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'+secure)
     if self.path=='/api/onboarding':
-     c.execute('UPDATE users SET onboarded=1 WHERE id=?',(u['id'],))
+     c.execute('UPDATE users SET onboarded=? WHERE id=?',(True if DATABASE_URL else 1,u['id']))
     elif self.path=='/api/profile':
      owner_name=str(d.get('owner_name','')).strip();shop=str(d.get('shop','')).strip();area=str(d.get('area','')).strip();phone=re.sub(r'[\s()-]','',str(d.get('phone','')).strip());email=str(d.get('email','')).strip().lower()
      if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254:raise ValueError('Enter a valid sign-in email address.')
