@@ -1,0 +1,28 @@
+# ShopSense
+Run `python3 server.py`, then open http://localhost:8081.
+
+Create an account to start an empty workspace. Inventory and bookkeeping entries persist in SQLite (`data/shopsense.db`), scoped to the signed-in user. Passwords are hashed with scrypt; sessions use HttpOnly, SameSite cookies. Data and secrets are excluded from Git.
+
+Features: signup/login/logout, inventory creation and sales, stock alerts, CSV export, marketing templates in English/Hindi, downloadable offer posters, payments received/expenses/withdrawal ledger.
+
+The ledger records entered transactions; it does not connect to banks or transfer money. Promotions use templates, not a language model. This development server binds to localhost. Before public launch, add TLS/secure cookies, login rate limiting, email verification and account recovery, operational backups, and production hosting. No native/mobile download package exists yet.
+
+## Verification
+Run `python3 tests/test_api.py` and `node tests/test_stock.cjs`.
+
+API regression tests use a temporary database and check signup/login/logout, onboarding persistence, account isolation, inventory validation, decimal ledger values, and malformed requests. Eight stock-rule boundary cases cover expiry, stockouts, low stock, overstock and healthy stock.
+
+Browser verification completed for signup, tutorial, inventory creation and decrement, English/Hindi promotions, copying, CSV and SVG downloads, payment records, chart updates and refresh persistence. Export contents were checked. No JavaScript errors appeared during those flows.
+
+Remaining scope limits: no live payment provider, no AI model integration, no CSV import, no password recovery, no public deployment. Inventory writes replace the account inventory list; concurrent editing from multiple devices is not yet supported. Preview terms/privacy need operator details before launch.
+
+## Indian retail workflows
+Customer khata records credit and partial repayments. Repayments are capped at the balance and atomically create a ledger payment. Overdue calculations allocate repayments to the oldest credit first. A distinct customer name/reference is required for each person.
+
+Payment method tags (Cash/UPI/Card/Bank) and date-filtered daily hisaab CSV exports are manual records, not bank-confirmed transactions. Existing untagged records display as unspecified.
+
+Supplier directory, coverage-based restock estimates, copyable order drafts, and English/Hindi/Marathi promotion templates with occasion selection are available. No orders or reminder messages are sent automatically. Restock estimates exclude expired inventory and use entered daily sales averages and recorded unit costs.
+
+
+## Gmail campaign setup
+The server reads `shopsense/.env` on startup. The file is ignored by Git and restricted to the current user. Replace the empty `SHOPSENSE_GMAIL_APP_PASSWORD` with a newly generated app password after revoking the one exposed in chat, then restart `python3 server.py`. Existing environment variables take precedence. Email is sent by SMTP over SSL; use the app's final confirmation to send. Never add credentials to source files or commit `.env`.
