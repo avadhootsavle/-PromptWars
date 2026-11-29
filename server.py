@@ -6,7 +6,7 @@ from pathlib import Path
 from email.message import EmailMessage
 from html import escape
 ROOT=Path(__file__).parent
-COOKIE_SECURE=os.environ.get('SHOPSENSE_COOKIE_SECURE','').strip().lower() in ('1','true','yes')
+COOKIE_SECURE=os.environ.get('SHOPSENSE_COOKIE_SECURE','true' if os.environ.get('VERCEL') else '').strip().lower() in ('1','true','yes')
 # Optional private local configuration. Existing process environment takes precedence.
 def load_local_env():
  path=ROOT/'.env'
@@ -94,18 +94,45 @@ else:
  with db() as c:
   for column in ('khata','suppliers','contacts','campaigns','sales'):
    if column not in [r[1] for r in c.execute('PRAGMA table_info(records)')]:c.execute(f"ALTER TABLE records ADD COLUMN {column} TEXT DEFAULT '[]'")
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS login_limits(limit_key TEXT PRIMARY KEY,window_start DOUBLE PRECISION NOT NULL,attempts INTEGER NOT NULL)')
 def status_date_expired(expiry):
  try:return date.fromisoformat(expiry)<datetime.now(ZoneInfo('Asia/Kolkata')).date()
  except (ValueError,TypeError):return True
 class Handler(SimpleHTTPRequestHandler):
  def __init__(self,*a,**k): super().__init__(*a,directory=str(ROOT/'dist'),**k)
+ def end_headers(self):
+  self.send_header('X-Content-Type-Options','nosniff')
+  self.send_header('X-Frame-Options','DENY')
+  self.send_header('Referrer-Policy','strict-origin-when-cross-origin')
+  self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+  self.send_header('Content-Security-Policy',"default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'")
+  if os.environ.get('VERCEL') or COOKIE_SECURE:self.send_header('Strict-Transport-Security','max-age=31536000; includeSubDomains')
+  super().end_headers()
  def reply(self,status,data,cookie=None):
-  self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff')
+  self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Cache-Control','no-store')
   if cookie: self.send_header('Set-Cookie',cookie)
   self.end_headers(); self.wfile.write(json.dumps(data).encode())
  def user(self,c):
   cookies=dict(p.strip().split('=',1) for p in self.headers.get('Cookie','').split(';') if '=' in p)
   return c.execute('SELECT users.* FROM sessions JOIN users ON users.id=sessions.user_id WHERE token=? AND expires>?',(cookies.get('session',''),time.time())).fetchone()
+ def login_limit_keys(self,email):
+  forwarded=self.headers.get('X-Forwarded-For','').split(',',1)[0].strip()
+  address=forwarded or (self.client_address[0] if self.client_address else 'unknown')
+  return [hashlib.sha256(('account\0'+email+'\0'+address).encode()).hexdigest(),hashlib.sha256(('address\0'+address).encode()).hexdigest()]
+ def login_is_limited(self,c,keys,now):
+  for index,key in enumerate(keys):
+   row=c.execute('SELECT window_start,attempts FROM login_limits WHERE limit_key=?',(key,)).fetchone()
+   if row and now-row['window_start']<900 and row['attempts']>=(8 if index==0 else 40):return True
+  return False
+ def record_login_failure(self,c,keys,now):
+  c.execute('DELETE FROM login_limits WHERE window_start<?',(now-900,))
+  for key in keys:
+   row=c.execute('SELECT window_start,attempts FROM login_limits WHERE limit_key=?',(key,)).fetchone()
+   start,count=(row['window_start'],row['attempts']+1) if row and now-row['window_start']<900 else (now,1)
+   c.execute('INSERT INTO login_limits(limit_key,window_start,attempts) VALUES(?,?,?) ON CONFLICT(limit_key) DO UPDATE SET window_start=excluded.window_start,attempts=excluded.attempts',(key,start,count))
+ def clear_login_limits(self,c,keys):
+  for key in keys:c.execute('DELETE FROM login_limits WHERE limit_key=?',(key,))
  def do_GET(self):
   path=self.path.split('?',1)[0]
   if path in ('/healthz','/api/healthz'):
@@ -143,8 +170,15 @@ class Handler(SimpleHTTPRequestHandler):
       except DB_INTEGRITY_ERRORS:raise ValueError('An account already exists for this email. Please sign in.')
       c.execute('INSERT INTO records(user_id) VALUES(?)',(uid,))
      else:
+      limit_keys=self.login_limit_keys(email);now=time.time()
+      if self.login_is_limited(c,limit_keys,now):return self.reply(429,{'error':'Too many sign-in attempts. Wait 15 minutes and try again.'})
       u=c.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
-      if not u or not hmac.compare_digest(u['password'],hashlib.scrypt(pw.encode(),salt=u['salt'].encode(),n=16384,r=8,p=1).hex()):return self.reply(401,{'error':'Email or password is incorrect.'})
+      salt=u['salt'] if u else 'shopsense-login-check'
+      password_hash=hashlib.scrypt(pw.encode(),salt=salt.encode(),n=16384,r=8,p=1).hex()
+      if not u or not hmac.compare_digest(u['password'],password_hash):
+       self.record_login_failure(c,limit_keys,now)
+       return self.reply(401,{'error':'Email or password is incorrect.'})
+      self.clear_login_limits(c,limit_keys)
       uid=u['id']
      token=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,uid,time.time()+86400))
      secure='; Secure' if COOKIE_SECURE else ''
@@ -212,13 +246,15 @@ class Handler(SimpleHTTPRequestHandler):
     elif self.path=='/api/contacts':
      contact=str(d.get('name','')).strip(); email=str(d.get('email','')).strip().lower()
      if not contact or len(contact)>80 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>254:raise ValueError('Enter a name and valid email address.')
+     if d.get('consent') is not True:raise ValueError('Confirm that this customer agreed to receive email offers.')
      rows=json.loads(c.execute('SELECT contacts FROM records WHERE user_id=?',(u['id'],)).fetchone()[0])
      if any(x['email']==email for x in rows):raise ValueError('This email is already in your customer list.')
-     rows.append({'id':secrets.token_hex(8),'name':contact,'email':email,'opted_in':True,'added':datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()})
+     consent_at=datetime.now(ZoneInfo('Asia/Kolkata')).isoformat()
+     rows.append({'id':secrets.token_hex(8),'name':contact,'email':email,'opted_in':True,'added':consent_at[:10],'consent_at':consent_at})
      c.execute('UPDATE records SET contacts=? WHERE user_id=?',(json.dumps(rows),u['id']))
     elif self.path=='/api/campaign':
      item_id=d.get('item_id'); subject=str(d.get('subject','')).strip(); body=str(d.get('body','')).strip(); ids=d.get('contact_ids');old_price=d.get('old_price');new_price=d.get('new_price')
-     if type(item_id) is not int or not subject or len(subject)>180 or not body or len(body)>5000 or not isinstance(ids,list) or not 1<=len(ids)<=50:raise ValueError('Choose a product, add a subject and message, and select 1 to 50 opted-in customers.')
+     if type(item_id) is not int or not subject or len(subject)>180 or any(ord(ch)<32 or ord(ch)==127 for ch in subject) or not body or len(body)>5000 or not isinstance(ids,list) or not 1<=len(ids)<=50:raise ValueError('Choose a product, add a single-line subject and message, and select 1 to 50 opted-in customers.')
      if isinstance(old_price,bool) or not isinstance(old_price,(int,float)) or isinstance(new_price,bool) or not isinstance(new_price,(int,float)) or not math.isfinite(old_price) or not math.isfinite(new_price) or not 0.01<=new_price<old_price<=1e9:raise ValueError('Enter valid prices. The offer price must be lower than the previous price.')
      rows=json.loads(c.execute('SELECT contacts FROM records WHERE user_id=?',(u['id'],)).fetchone()[0]); chosen=[x for x in rows if x['id'] in ids and x['opted_in']]
      if len(chosen)!=len(set(ids)):raise ValueError('Recipients must be opted-in customers in your list.')

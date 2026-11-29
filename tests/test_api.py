@@ -16,15 +16,26 @@ class API(unittest.TestCase):
   req=urllib.request.Request(f'http://localhost:{self.port}/api/'+path,data=json.dumps(data).encode() if data is not None else None,headers={'Content-Type':'application/json'})
   try:r=(client or self.client).open(req)
   except urllib.error.HTTPError as e:r=e
-  self.assertEqual(r.status,expected);return json.load(r)
+  try:self.assertEqual(r.status,expected);return json.load(r)
+  finally:r.close()
  def signup(self,suffix):self.call('signup',{'email':suffix+'@example.test','password':'Testing-pass-123','shop':'Test shop','area':'Test area'})
  def test_health_endpoint(self):
   for path in ('/healthz','/api/healthz'):
    with urllib.request.urlopen(f'http://localhost:{self.port}{path}') as response:self.assertEqual(response.status,200);self.assertEqual(response.read().strip(),b'ok')
+ def test_security_headers(self):
+  with urllib.request.urlopen(f'http://localhost:{self.port}/') as response:
+   self.assertEqual(response.headers['X-Content-Type-Options'],'nosniff')
+   self.assertEqual(response.headers['X-Frame-Options'],'DENY')
+   self.assertEqual(response.headers['Referrer-Policy'],'strict-origin-when-cross-origin')
+   self.assertIn("script-src 'self'",response.headers['Content-Security-Policy'])
  def test_auth_onboarding_persistence(self):
   self.call('workspace',expected=401);self.signup('auth');self.assertFalse(self.call('workspace')['onboarded']);self.call('onboarding',{});self.call('logout',{});self.call('workspace',expected=401)
   self.call('login',{'email':'auth@example.test','password':'Wrong-password-123'},401)
   self.call('login',{'email':'auth@example.test','password':'Testing-pass-123'});self.assertTrue(self.call('workspace')['onboarded'])
+ def test_login_throttle(self):
+  self.signup('throttle')
+  for _ in range(8):self.call('login',{'email':'throttle@example.test','password':'Wrong-password-123'},401)
+  self.call('login',{'email':'throttle@example.test','password':'Testing-pass-123'},429)
  def test_inventory_validation_and_isolation(self):
   self.signup('inventory');item={'id':1,'name':'Bread <test>','qty':10,'price':10.75,'cost':8,'daily':2,'expiry':'2030-01-01'}
   self.call('items',{'items':[item]});self.assertEqual(self.call('workspace')['items'],[item])
@@ -58,8 +69,10 @@ class API(unittest.TestCase):
  def test_sales_history_and_campaign_optout(self):
   self.signup('sales')
   self.call('items',{'items':[{'id':7,'name':'Tea','qty':5,'price':20.5,'cost':10,'daily':1,'expiry':'2030-01-01'}]})
-  self.call('contacts',{'name':'Asha','email':'asha@example.test'})
-  state=self.call('workspace');cid=state['contacts'][0]['id'];self.assertTrue(state['contacts'][0]['opted_in'])
+  self.call('contacts',{'name':'Asha','email':'asha@example.test'},400)
+  self.call('contacts',{'name':'Asha','email':'asha@example.test','consent':False},400)
+  self.call('contacts',{'name':'Asha','email':'asha@example.test','consent':True})
+  state=self.call('workspace');cid=state['contacts'][0]['id'];self.assertTrue(state['contacts'][0]['opted_in']);self.assertIn('consent_at',state['contacts'][0])
   self.call('sale',{'customer':'Asha','item_id':7,'qty':2,'method':'upi'})
   state=self.call('workspace');self.assertEqual(state['sales'][0]['total'],41);self.assertEqual(state['sales'][0]['customer'],'Asha');self.assertEqual(state['items'][0]['qty'],3);self.assertEqual(state['ledger'][0]['method'],'upi')
   self.call('contact-preference',{'id':cid,'opted_in':False});self.assertFalse(self.call('workspace')['contacts'][0]['opted_in'])
@@ -68,9 +81,10 @@ class API(unittest.TestCase):
   self.signup('campaign-validation')
   product={'id':13,'name':'Fresh Milk','qty':5,'price':50,'cost':40,'daily':2,'expiry':'2030-01-01'}
   self.call('items',{'items':[product]})
-  self.call('contacts',{'name':'Customer','email':'customer@example.test'})
+  self.call('contacts',{'name':'Customer','email':'customer@example.test','consent':True})
   cid=self.call('workspace')['contacts'][0]['id']
   base={'item_id':13,'subject':'Local offer','body':'Visit the shop','contact_ids':[cid]}
+  self.call('campaign',{**base,'subject':'Offer\r\nBcc: attacker@example.test','old_price':50,'new_price':45},400)
   self.call('campaign',{**base,'old_price':50,'new_price':50},400)
   self.call('campaign',{**base,'old_price':50,'new_price':0},400)
   self.call('items',{'items':[{**product,'qty':0}]})
